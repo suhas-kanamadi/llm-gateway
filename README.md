@@ -53,7 +53,6 @@ Tested locally with `k6` ramping up to **25 concurrent virtual users** over 50 s
 
 ![Grafana Dashboard — Cache Hit Ratio and p95 TTFT Hit vs Miss](docs/grafana.png)
 
-*Save your Grafana screenshot to `docs/grafana-dashboard.png` to render it here.*
 
 ### PromQL Queries Used
 
