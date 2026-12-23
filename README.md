@@ -51,7 +51,7 @@ Tested locally with `k6` ramping up to **25 concurrent virtual users** over 50 s
 
 ## Observability Dashboard
 
-![Grafana Dashboard — Cache Hit Ratio and p95 TTFT Hit vs Miss](docs/grafana-dashboard.png)
+![Grafana Dashboard — Cache Hit Ratio and p95 TTFT Hit vs Miss](docs/grafana.png)
 
 *Save your Grafana screenshot to `docs/grafana-dashboard.png` to render it here.*
 
