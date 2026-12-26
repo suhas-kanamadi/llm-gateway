@@ -2,18 +2,19 @@ import asyncio
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
 import redis
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel
 
 from app.cache import SemanticCache
 from app.rate_limit import TokenBucketRateLimiter
-
-app = FastAPI(title="LLM Gateway v2")
+from app.telemetry import TelemetryProducer
+from app.upstream import generate_with_failover
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -21,8 +22,19 @@ redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=Tr
 
 cache = SemanticCache(redis_client=redis_client, threshold=0.85, hnsw_m=32, ef_search=64)
 rate_limiter = TokenBucketRateLimiter(redis_client=redis_client, capacity=20, refill_rate=10.0)
+telemetry = TelemetryProducer()
 
-# Existing v1 metrics
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await telemetry.start()
+    yield
+    await telemetry.stop()
+
+
+app = FastAPI(title="LLM Gateway v3", lifespan=lifespan)
+
+# Metrics
 REQUESTS_TOTAL = Counter(
     "gateway_requests_total",
     "Total LLM gateway requests",
@@ -34,8 +46,6 @@ TTFT_SECONDS = Histogram(
     ["cache_status"],
     buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0],
 )
-
-# New v2 metrics
 RATE_LIMITED_TOTAL = Counter(
     "gateway_rate_limited_total",
     "Total requests rejected by token-bucket rate limiter",
@@ -45,6 +55,11 @@ CACHE_LOOKUP_SECONDS = Histogram(
     "gateway_cache_lookup_seconds",
     "Semantic cache lookup latency (FAISS HNSW) in seconds",
     buckets=[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
+)
+UPSTREAM_FAILOVERS_TOTAL = Counter(
+    "gateway_upstream_failovers_total",
+    "Total upstream failover events",
+    ["from_provider", "to_provider"],
 )
 
 
@@ -59,7 +74,13 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = True
 
 
-async def stream_sse_response(text: str, delay_first: float = 0.0, delay_token: float = 0.0, cache_status: str = "hit", req_start: float = 0.0):
+async def stream_sse_response(
+    text: str,
+    delay_first: float = 0.0,
+    delay_token: float = 0.0,
+    cache_status: str = "hit",
+    req_start: float = 0.0,
+):
     words = text.split()
     first = True
     for i, word in enumerate(words):
@@ -90,7 +111,7 @@ async def stream_sse_response(text: str, delay_first: float = 0.0, delay_token: 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "v2", "indexed_vectors": cache.index.ntotal}
+    return {"status": "ok", "version": "v3", "indexed_vectors": cache.index.ntotal}
 
 
 @app.get("/metrics")
@@ -103,8 +124,10 @@ async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
     x_api_key: Optional[str] = Header(default="default-tenant"),
+    x_simulate_primary_429: Optional[str] = Header(default="false"),
 ):
     tenant = x_api_key or (request.client.host if request.client else "anonymous")
+    force_fail = (x_simulate_primary_429 or "").lower() == "true"
 
     # 1. Atomic Redis Lua token-bucket rate limit check
     allowed, remaining, retry_after = rate_limiter.check(tenant, cost=1)
@@ -129,6 +152,18 @@ async def chat_completions(
 
     if hit_data:
         REQUESTS_TOTAL.labels(cache_status="hit").inc()
+        ttft_ms = (time.perf_counter() - req_start) * 1000.0
+        asyncio.create_task(
+            telemetry.emit(
+                tenant=tenant,
+                provider="cache",
+                cache_status="hit",
+                ttft_ms=ttft_ms,
+                prompt_tokens=len(prompt.split()),
+                completion_tokens=len(hit_data["response"].split()),
+                failover_used=False,
+            )
+        )
         return StreamingResponse(
             stream_sse_response(
                 text=hit_data["response"],
@@ -141,23 +176,42 @@ async def chat_completions(
             headers={
                 "X-Cache-Status": "HIT",
                 "X-Cache-Similarity": f"{score:.4f}",
+                "X-Provider-Used": "cache",
                 "X-RateLimit-Remaining": f"{int(remaining)}",
             },
         )
 
-    # 3. Cache miss -> simulated upstream LLM stream
+    # 3. Cache miss -> Upstream routing with automatic failover (Groq -> Ollama -> Mock)
     REQUESTS_TOTAL.labels(cache_status="miss").inc()
-    simulated_reply = (
-        f"Simulated LLM response for prompt: '{prompt}'. "
-        "This response has been embedded and indexed in FAISS HNSW for future semantic hits."
+    messages_dict = [m.model_dump() for m in payload.messages]
+    reply_text, provider_used, prompt_tokens, completion_tokens, failover_used = (
+        await generate_with_failover(messages_dict, force_fail_primary=force_fail)
     )
-    cache.store(prompt, simulated_reply, vec)
+
+    if failover_used:
+        UPSTREAM_FAILOVERS_TOTAL.labels(from_provider="groq", to_provider=provider_used).inc()
+
+    cache.store(prompt, reply_text, vec)
+    ttft_ms = (time.perf_counter() - req_start) * 1000.0
+
+    # Non-blocking telemetry push to Redpanda
+    asyncio.create_task(
+        telemetry.emit(
+            tenant=tenant,
+            provider=provider_used,
+            cache_status="miss",
+            ttft_ms=ttft_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            failover_used=failover_used,
+        )
+    )
 
     return StreamingResponse(
         stream_sse_response(
-            text=simulated_reply,
-            delay_first=0.4,
-            delay_token=0.05,
+            text=reply_text,
+            delay_first=0.0,
+            delay_token=0.02,
             cache_status="miss",
             req_start=req_start,
         ),
@@ -165,6 +219,8 @@ async def chat_completions(
         headers={
             "X-Cache-Status": "MISS",
             "X-Cache-Similarity": f"{score:.4f}",
+            "X-Provider-Used": provider_used,
+            "X-Failover-Used": str(failover_used).lower(),
             "X-RateLimit-Remaining": f"{int(remaining)}",
         },
     )
