@@ -90,17 +90,18 @@ Measured across 200 queries on 384-dim L2-normalized synthetic embeddings (match
 | **10,000 vectors** | **0.100 ms/query** | 0.366 ms/query | 0.27x | 0.624 s |
 | **1,000,000 vectors** | 52.765 ms/query | **0.886 ms/query** | **59.55x** | 302.814 s |
 
-### 4. Gateway Load Test (v1 Baseline — `benchmarks/load_test.js`)
+### 4. Gateway Load Tests (v3 vs. v1 Baseline — `benchmarks/load_test.js`)
 
 Tested locally with `k6` ramping up to **25 concurrent virtual users** over 50 seconds:
 
-| Metric | Result |
-| :--- | :--- |
-| **Total Requests** | 2,170 |
-| **Throughput** | 43.25 req/s |
-| **Success Rate** | 100.00% (0 failed out of 2,170) |
-| **Checks Passed** | 4,340 / 4,340 (`status is 200`, `contains [DONE]`) |
-| **Min / Median / p90 / p95 Latency** | 11.26 ms / 91.61 ms / 262.17 ms / 375.57 ms |
+| Metric | v1 Baseline | v3 (Per-VU Tenants, `USE_MOCK_ONLY=true`) | v3 (Single Shared Tenant — Rate-Limit Test) |
+| :--- | :--- | :--- | :--- |
+| **Total Requests** | 2,170 | **2,398** | 3,238 |
+| **Throughput** | 43.25 req/s | **47.90 req/s** | 64.53 req/s |
+| **HTTP 200 / 429** | 2,170 / 0 | **2,398 / 0** (100% checks passed) | 510 / 2,728 (exact `20 + 10/s` token bucket) |
+| **Min / Median Latency** | 11.26 ms / 91.61 ms | **10.53 ms / 71.89 ms** | 0.90 ms / 13.30 ms |
+| **p90 / p95 Latency** | 262.17 ms / 375.57 ms | **187.14 ms / 235.86 ms** | 26.70 ms / 30.99 ms |
+
 
 ## Observability Dashboards
 
