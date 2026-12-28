@@ -20,85 +20,97 @@ class UpstreamError(Exception):
         super().__init__(f"{provider} failed ({status_code}): {message}")
 
 
-async def _call_openai_compat(
+async def _stream_openai_compat(
     url: str,
     model: str,
     messages: List[dict],
     headers: dict,
     provider_name: str,
     timeout_s: float = 45.0,
-) -> Tuple[str, int, int]:
-    """Calls an OpenAI-compatible chat completions endpoint.
-    Returns (response_text, prompt_tokens, completion_tokens).
-    """
-    payload = {"model": model, "messages": messages, "stream": False}
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.post(url, json=payload, headers=headers)
-        if resp.status_code == 429 or resp.status_code >= 500:
-            raise UpstreamError(provider_name, resp.status_code, resp.text[:200])
-        resp.raise_for_status()
-        data = resp.json()
+) -> AsyncGenerator[str, None]:
+    """Yields real token deltas from an OpenAI-compatible SSE stream."""
+    payload = {"model": model, "messages": messages, "stream": True}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=10.0)) as client:
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            if resp.status_code == 429 or resp.status_code >= 500:
+                body = await resp.aread()
+                raise UpstreamError(provider_name, resp.status_code, body.decode("utf-8", "ignore")[:200])
+            resp.raise_for_status()
 
-    text = data["choices"][0]["message"]["content"]
-    usage = data.get("usage", {})
-    prompt_tokens = usage.get("prompt_tokens", max(1, len(messages[-1]["content"].split())))
-    completion_tokens = usage.get("completion_tokens", max(1, len(text.split())))
-    return text, prompt_tokens, completion_tokens
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[len("data:"):].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                    delta = chunk["choices"][0].get("delta", {}).get("content", "")
+                    if delta:
+                        yield delta
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
 
 
-async def generate_with_failover(
+async def open_stream_with_failover(
     messages: List[dict],
     force_fail_primary: bool = False,
-) -> Tuple[str, str, int, int, bool]:
-    """Tries Primary (Groq) -> Fallback (Ollama) -> Local Mock.
-    Returns (text, provider_used, prompt_tokens, completion_tokens, failover_used).
+) -> Tuple[AsyncGenerator[str, None], str, bool]:
+    """Establishes a live streaming connection with automatic pre-token failover.
+    Returns (token_stream, provider_used, failover_used) after peeking the first chunk
+    so failover happens transparently before any bytes are sent to the client.
     """
     prompt_text = messages[-1]["content"] if messages else ""
     failover_used = False
 
-    # 1. Try Primary: Groq
+    candidates = []
     if force_fail_primary:
         logger.warning("Simulating 429 on primary provider (groq) -> failing over")
         failover_used = True
     elif GROQ_API_KEY:
+        candidates.append((
+            "groq",
+            "https://api.groq.com/openai/v1/chat/completions",
+            GROQ_MODEL,
+            {"Authorization": f"Bearer {GROQ_API_KEY}"},
+            10.0,
+        ))
+
+    candidates.append((
+        "ollama",
+        OLLAMA_URL,
+        OLLAMA_MODEL,
+        {"Content-Type": "application/json"},
+        45.0,
+    ))
+
+    for provider_name, url, model, headers, timeout_s in candidates:
+        gen = _stream_openai_compat(url, model, messages, headers, provider_name, timeout_s)
         try:
-            text, p_tok, c_tok = await _call_openai_compat(
-                url="https://api.groq.com/openai/v1/chat/completions",
-                model=GROQ_MODEL,
-                messages=messages,
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                provider_name="groq",
-                timeout_s=8.0,
-            )
-            return text, "groq", p_tok, c_tok, False
+            # Peek the very first token to confirm the upstream is alive & not 429'd
+            first_token = await gen.__anext__()
+
+            async def _chained_stream(first=first_token, rest=gen) -> AsyncGenerator[str, None]:
+                yield first
+                async for tok in rest:
+                    yield tok
+
+            return _chained_stream(), provider_name, failover_used
+        except StopAsyncIteration:
+            logger.warning("Provider (%s) returned empty stream, trying next", provider_name)
+            failover_used = True
         except (UpstreamError, httpx.TimeoutException, httpx.RequestError) as exc:
-            logger.warning("Primary (groq) failed, failing over to ollama: %s", exc)
+            logger.warning("Provider (%s) failed before first token, failing over: %s", provider_name, exc)
             failover_used = True
 
-    # 2. Try Fallback: Local Ollama
-    try:
-        text, p_tok, c_tok = await _call_openai_compat(
-            url=OLLAMA_URL,
-            model=OLLAMA_MODEL,
-            messages=messages,
-            headers={"Content-Type": "application/json"},
-            provider_name="ollama",
-            timeout_s=20.0,
+    # Safe local mock stream fallback
+    async def _mock_stream() -> AsyncGenerator[str, None]:
+        mock_text = (
+            f"Fallback mock response for: '{prompt_text}'. "
+            "Served locally because upstream providers were unavailable or rate-limited."
         )
-        return text, "ollama", p_tok, c_tok, failover_used
-    except (UpstreamError, httpx.TimeoutException, httpx.RequestError) as exc:
-        logger.warning("Fallback (ollama) unavailable, using local mock: %s", exc)
-        failover_used = True
+        words = mock_text.split()
+        for i, word in enumerate(words):
+            yield (word + " ") if i < len(words) - 1 else word
 
-    # 3. Safe local mock fallback (so testing always succeeds)
-    mock_text = (
-        f"Fallback mock response for: '{prompt_text}'. "
-        "Served locally because upstream providers were unavailable or rate-limited."
-    )
-    return (
-        mock_text,
-        "mock",
-        max(1, len(prompt_text.split())),
-        max(1, len(mock_text.split())),
-        failover_used,
-    )
+    return _mock_stream(), "mock", True

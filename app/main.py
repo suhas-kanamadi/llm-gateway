@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from app.cache import SemanticCache
 from app.rate_limit import TokenBucketRateLimiter
 from app.telemetry import TelemetryProducer
-from app.upstream import generate_with_failover
+from app.upstream import open_stream_with_failover
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -181,40 +181,62 @@ async def chat_completions(
             },
         )
 
-    # 3. Cache miss -> Upstream routing with automatic failover (Groq -> Ollama -> Mock)
+    # 3. Cache miss -> Live upstream streaming with pre-token failover
     REQUESTS_TOTAL.labels(cache_status="miss").inc()
     messages_dict = [m.model_dump() for m in payload.messages]
-    reply_text, provider_used, prompt_tokens, completion_tokens, failover_used = (
-        await generate_with_failover(messages_dict, force_fail_primary=force_fail)
+    token_stream, provider_used, failover_used = await open_stream_with_failover(
+        messages_dict, force_fail_primary=force_fail
     )
 
     if failover_used:
         UPSTREAM_FAILOVERS_TOTAL.labels(from_provider="groq", to_provider=provider_used).inc()
 
-    cache.store(prompt, reply_text, vec)
-    ttft_ms = (time.perf_counter() - req_start) * 1000.0
+    async def live_sse_generator():
+        assembled_chunks = []
+        ttft_ms = 0.0
+        first = True
 
-    # Non-blocking telemetry push to Redpanda
-    asyncio.create_task(
-        telemetry.emit(
-            tenant=tenant,
-            provider=provider_used,
-            cache_status="miss",
-            ttft_ms=ttft_ms,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            failover_used=failover_used,
+        async for token_delta in token_stream:
+            if first:
+                ttft = time.perf_counter() - req_start
+                ttft_ms = ttft * 1000.0
+                TTFT_SECONDS.labels(cache_status="miss").observe(ttft)
+                first = False
+
+            assembled_chunks.append(token_delta)
+            chunk = {
+                "id": "chatcmpl-gateway",
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": token_delta},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            yield f"data: {json.dumps(chunk)}\n\n"
+
+        yield "data: [DONE]\n\n"
+
+        # Store full response in FAISS + Redis & emit Redpanda telemetry off the hot path
+        full_reply = "".join(assembled_chunks)
+        if full_reply.strip():
+            cache.store(prompt, full_reply, vec)
+        asyncio.create_task(
+            telemetry.emit(
+                tenant=tenant,
+                provider=provider_used,
+                cache_status="miss",
+                ttft_ms=ttft_ms,
+                prompt_tokens=max(1, len(prompt.split())),
+                completion_tokens=max(1, len(full_reply.split())),
+                failover_used=failover_used,
+            )
         )
-    )
 
     return StreamingResponse(
-        stream_sse_response(
-            text=reply_text,
-            delay_first=0.0,
-            delay_token=0.02,
-            cache_status="miss",
-            req_start=req_start,
-        ),
+        live_sse_generator(),
         media_type="text/event-stream",
         headers={
             "X-Cache-Status": "MISS",
